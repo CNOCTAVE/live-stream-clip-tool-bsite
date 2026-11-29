@@ -78,6 +78,7 @@ public sealed class Database
                 task_type     TEXT NOT NULL DEFAULT 'slice',
                 recording_id  INTEGER,
                 clip_id       INTEGER,
+                payload       TEXT NOT NULL DEFAULT '',
                 status        TEXT NOT NULL DEFAULT 'pending',
                 attempts      INTEGER NOT NULL DEFAULT 0,
                 last_error    TEXT NOT NULL DEFAULT '',
@@ -88,6 +89,8 @@ public sealed class Database
                 CHECK (
                     (task_type = 'slice' AND recording_id IS NOT NULL AND clip_id IS NULL)
                     OR (task_type = 'transcribe' AND clip_id IS NOT NULL AND recording_id IS NULL)
+                    OR (task_type = 'merge' AND recording_id IS NULL AND clip_id IS NULL
+                        AND payload <> '')
                 )
             );
 
@@ -147,6 +150,7 @@ public sealed class Database
                     task_type     TEXT NOT NULL DEFAULT 'slice',
                     recording_id  INTEGER,
                     clip_id       INTEGER,
+                    payload       TEXT NOT NULL DEFAULT '',
                     status        TEXT NOT NULL DEFAULT 'pending',
                     attempts      INTEGER NOT NULL DEFAULT 0,
                     last_error    TEXT NOT NULL DEFAULT '',
@@ -157,6 +161,8 @@ public sealed class Database
                     CHECK (
                         (task_type = 'slice' AND recording_id IS NOT NULL AND clip_id IS NULL)
                         OR (task_type = 'transcribe' AND clip_id IS NOT NULL AND recording_id IS NULL)
+                        OR (task_type = 'merge' AND recording_id IS NULL AND clip_id IS NULL
+                            AND payload <> '')
                     )
                 );
 
@@ -166,6 +172,61 @@ public sealed class Database
                 FROM clip_queue_legacy;
 
                 DROP TABLE clip_queue_legacy;
+                """;
+            queueMig.ExecuteNonQuery();
+        }
+
+        // 队列升级：合并切片任务用 payload 存放待合并的切片 id 等信息。
+        var hasPayload = false;
+        using (var check = conn.CreateCommand())
+        {
+            check.CommandText = "PRAGMA table_info(clip_queue);";
+            using var reader = check.ExecuteReader();
+            while (reader.Read())
+            {
+                if (string.Equals(reader.GetString(1), "payload", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasPayload = true;
+                    break;
+                }
+            }
+        }
+
+        if (!hasPayload)
+        {
+            using var queueMig = conn.CreateCommand();
+            queueMig.CommandText = """
+                ALTER TABLE clip_queue RENAME TO clip_queue_legacy2;
+
+                CREATE TABLE clip_queue (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_type     TEXT NOT NULL DEFAULT 'slice',
+                    recording_id  INTEGER,
+                    clip_id       INTEGER,
+                    payload       TEXT NOT NULL DEFAULT '',
+                    status        TEXT NOT NULL DEFAULT 'pending',
+                    attempts      INTEGER NOT NULL DEFAULT 0,
+                    last_error    TEXT NOT NULL DEFAULT '',
+                    created_at    TEXT NOT NULL,
+                    updated_at    TEXT NOT NULL,
+                    FOREIGN KEY (recording_id) REFERENCES recordings(id) ON DELETE CASCADE,
+                    FOREIGN KEY (clip_id) REFERENCES clips(id) ON DELETE CASCADE,
+                    CHECK (
+                        (task_type = 'slice' AND recording_id IS NOT NULL AND clip_id IS NULL)
+                        OR (task_type = 'transcribe' AND clip_id IS NOT NULL AND recording_id IS NULL)
+                        OR (task_type = 'merge' AND recording_id IS NULL AND clip_id IS NULL
+                            AND payload <> '')
+                    )
+                );
+
+                INSERT INTO clip_queue
+                    (id, task_type, recording_id, clip_id, status, attempts, last_error,
+                     created_at, updated_at)
+                SELECT id, task_type, recording_id, clip_id, status, attempts, last_error,
+                       created_at, updated_at
+                FROM clip_queue_legacy2;
+
+                DROP TABLE clip_queue_legacy2;
                 """;
             queueMig.ExecuteNonQuery();
         }

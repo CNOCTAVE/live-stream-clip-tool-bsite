@@ -2,10 +2,38 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of LiveStreamClipTool; see LICENSE for the full license text.
 
+using System.Text.Json;
+
 namespace LiveStreamClipTool.Data;
 
 public sealed record QueueTask(
-    long Id, string TaskType, long? RecordingId, long? ClipId);
+    long Id, string TaskType, long? RecordingId, long? ClipId, string Payload);
+
+/// <summary>合并切片任务的参数：待合并切片 id、主播、序号与输出路径。</summary>
+public sealed class MergePayload
+{
+    public List<long> ClipIds { get; set; } = new();
+    public long StreamerId { get; set; }
+    public string StreamerNickname { get; set; } = "";
+    public int Sequence { get; set; }
+    public string OutputPath { get; set; } = "";
+    /// <summary>选中项里时间最晚的切片时间；合并结果排在它之后一位。</summary>
+    public DateTime AnchorClipTime { get; set; }
+
+    public string Serialize() => JsonSerializer.Serialize(this);
+
+    public static MergePayload? Deserialize(string json)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<MergePayload>(json);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+}
 
 /// <summary>
 /// 自动切片与语音转文字共用的串行任务队列。
@@ -53,12 +81,29 @@ public sealed class ClipQueueRepository
         return cmd.ExecuteNonQuery() > 0;
     }
 
+    /// <summary>合并切片任务插到队列首位：用小于现有所有任务 id 的 id 入队。</summary>
+    public void EnqueueMerge(MergePayload payload)
+    {
+        using var conn = _db.Open();
+        using var cmd = conn.CreateCommand();
+        var now = RepoUtil.Fmt(DateTime.Now);
+        cmd.CommandText = """
+            INSERT INTO clip_queue
+                (id, task_type, payload, status, attempts, last_error, created_at, updated_at)
+            VALUES ((SELECT COALESCE(MIN(id), 0) - 1 FROM clip_queue),
+                    'merge', @payload, 'pending', 0, '', @now, @now);
+            """;
+        cmd.Parameters.AddWithValue("@payload", payload.Serialize());
+        cmd.Parameters.AddWithValue("@now", now);
+        cmd.ExecuteNonQuery();
+    }
+
     public QueueTask? GetNextPending()
     {
         using var conn = _db.Open();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT id, task_type, recording_id, clip_id FROM clip_queue
+            SELECT id, task_type, recording_id, clip_id, COALESCE(payload, '') FROM clip_queue
             WHERE status = 'pending' ORDER BY id ASC LIMIT 1;
             """;
         using var reader = cmd.ExecuteReader();
@@ -70,7 +115,8 @@ public sealed class ClipQueueRepository
             reader.GetInt64(0),
             reader.GetString(1),
             reader.IsDBNull(2) ? null : reader.GetInt64(2),
-            reader.IsDBNull(3) ? null : reader.GetInt64(3));
+            reader.IsDBNull(3) ? null : reader.GetInt64(3),
+            reader.GetString(4));
     }
 
     public (long Id, string Status, string LastError)? FindByClip(long clipId)

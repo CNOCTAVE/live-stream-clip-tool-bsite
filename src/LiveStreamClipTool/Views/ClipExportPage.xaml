@@ -29,6 +29,12 @@
 
         <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
             <Button Content="刷新" Click="Refresh_Click" />
+            <Button x:Name="MergeButton" Content="合并切片"
+                    AutomationProperties.AutomationId="MergeClipsButton"
+                    Click="Merge_Click" />
+            <Button x:Name="DeleteSelectedButton" Content="一键删除"
+                    AutomationProperties.AutomationId="DeleteSelectedButton"
+                    Click="DeleteSelected_Click" />
             <ProgressRing x:Name="BusyRing" Width="20" Height="20" IsActive="False" />
             <TextBlock FontSize="12" VerticalAlignment="Center"
                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
@@ -106,10 +112,16 @@
                                     <Grid MinHeight="52" Padding="2,4" ColumnSpacing="8"
                                           ToolTipService.ToolTip="{x:Bind FilePath}">
                                         <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
-                                        <StackPanel Spacing="3">
+                                        <CheckBox Grid.Column="0" MinWidth="0"
+                                                  VerticalAlignment="Center"
+                                                  IsChecked="{x:Bind IsSelected, Mode=TwoWay}"
+                                                  AutomationProperties.AutomationId="ClipMergeCheckBox"
+                                                  ToolTipService.ToolTip="勾选以合并切片" />
+                                        <StackPanel Grid.Column="1" Spacing="3">
                                             <TextBlock Text="{x:Bind Title}" FontSize="13" FontWeight="SemiBold"
                                                        TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
                                             <TextBlock Text="{x:Bind MetaText}" FontSize="11"
@@ -119,7 +131,7 @@
                                                        TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
                                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                         </StackPanel>
-                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4"
+                                        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4"
                                                     VerticalAlignment="Center">
                                             <Button Content="打开" FontSize="12" MinWidth="0"
                                                     Padding="8,3" Click="OpenVideo_Click" />

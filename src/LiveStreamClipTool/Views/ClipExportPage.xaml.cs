@@ -4,6 +4,7 @@
 
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using LiveStreamClipTool.Data;
 using LiveStreamClipTool.Services;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -177,6 +178,9 @@ public sealed partial class ClipExportPage : Page
             ClipRows.Add(new ClipExportRow
             {
                 Id = clip.Id,
+                StreamerId = clip.StreamerId,
+                StreamerNickname = clip.StreamerNickname,
+                ClipTime = clip.ClipTime,
                 Title = string.IsNullOrWhiteSpace(clip.Title) ? fileName : clip.Title,
                 MetaText = $"{clip.StreamerNickname} · {clip.ClipTime:yyyy-MM-dd HH:mm:ss} · " +
                            RecordingService.FormatDuration(clip.DurationSeconds),
@@ -231,6 +235,81 @@ public sealed partial class ClipExportPage : Page
         LoadPage();
         SyncTranscriptState();
         ShowInfo(InfoBarSeverity.Success, "切片列表已刷新");
+    }
+
+    private void Merge_Click(object sender, RoutedEventArgs e)
+    {
+        if (_exporting)
+        {
+            ShowInfo(InfoBarSeverity.Warning, "正在导出，请稍候再合并");
+            return;
+        }
+        var selected = ClipRows.Where(row => row.IsSelected)
+            .OrderBy(row => row.ClipTime).ThenBy(row => row.Id)
+            .ToList();
+        if (selected.Count < 2)
+        {
+            ShowInfo(InfoBarSeverity.Warning, "请勾选至少 2 个切片后再合并");
+            return;
+        }
+        var streamerId = selected[0].StreamerId;
+        if (selected.Any(row => row.StreamerId != streamerId))
+        {
+            ShowInfo(InfoBarSeverity.Error, "只能合并相同主播的切片");
+            return;
+        }
+        if (selected.Any(row => !File.Exists(row.FilePath)))
+        {
+            ShowInfo(InfoBarSeverity.Error, "选中的切片中有文件不存在，无法合并");
+            return;
+        }
+
+        var dir = Path.GetDirectoryName(selected[0].FilePath) ?? "";
+        if (dir.Length == 0 || !Directory.Exists(dir))
+        {
+            ShowInfo(InfoBarSeverity.Error, "切片所在文件夹不存在");
+            return;
+        }
+
+        var nickname = selected[0].StreamerNickname;
+        var ext = Path.GetExtension(selected[0].FilePath);
+        if (ext.Length == 0)
+        {
+            ext = ".mp4";
+        }
+        var sequence = AppServices.Clips.GetMaxSequence(streamerId) + 1;
+        var part = PathService.SanitizePart(
+            string.IsNullOrWhiteSpace(nickname) ? selected[0].FileName : nickname);
+        var fileName = $"{part}_第{sequence:00}段_合并{ext}";
+        var outputPath = Path.Combine(dir, fileName);
+        for (var i = 2; File.Exists(outputPath); i++)
+        {
+            fileName = $"{part}_第{sequence:00}段_合并_{i}{ext}";
+            outputPath = Path.Combine(dir, fileName);
+        }
+
+        // 锚点取该主播所有切片里时间最晚的一项，合并结果排在它之后一位。
+        var anchorTime = AppServices.Clips.GetMaxClipTime(streamerId);
+        var payload = new MergePayload
+        {
+            ClipIds = selected.Select(row => row.Id).ToList(),
+            StreamerId = streamerId,
+            StreamerNickname = nickname,
+            Sequence = sequence,
+            OutputPath = outputPath,
+            AnchorClipTime = anchorTime
+        };
+        if (!AppServices.AutoClip.QueueMerge(payload))
+        {
+            ShowInfo(InfoBarSeverity.Error, "合并任务加入队列失败");
+            return;
+        }
+        foreach (var row in selected)
+        {
+            row.IsSelected = false;
+        }
+        ShowInfo(InfoBarSeverity.Success,
+            $"已将 {selected.Count} 个切片加入合并队列首位，新序号 第{sequence}段；原切片保留");
     }
 
     private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
@@ -677,6 +756,68 @@ public sealed partial class ClipExportPage : Page
             TranscriptBox.Height = 70;
             TranscriptToggleButton.Content = "展开";
         }
+    }
+
+    private async void DeleteSelected_Click(object sender, RoutedEventArgs e)
+    {
+        if (_exporting)
+        {
+            ShowInfo(InfoBarSeverity.Warning, "正在导出，请稍候再删除");
+            return;
+        }
+        var rows = ClipRows.Where(row => row.IsSelected).ToList();
+        if (rows.Count == 0)
+        {
+            ShowInfo(InfoBarSeverity.Warning, "请先勾选要删除的切片");
+            return;
+        }
+
+        var dialog = new ContentDialog
+        {
+            Title = "删除切片",
+            Content = $"确定删除选中的 {rows.Count} 个切片吗？\n" +
+                      "切片文件、同名文字文件、封面图片和识别队列任务会一并删除。",
+            PrimaryButtonText = "删除",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = XamlRoot
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+        {
+            return;
+        }
+
+        var removed = 0;
+        var missing = 0;
+        var failed = 0;
+        var errors = new List<string>();
+        foreach (var row in rows)
+        {
+            var result = ClipDeletion.Delete(row.Id, row.FilePath);
+            if (result.Ok)
+            {
+                removed++;
+                if (result.Missing)
+                {
+                    missing++;
+                }
+            }
+            else
+            {
+                failed++;
+                if (errors.Count < 3)
+                {
+                    errors.Add(result.Error);
+                }
+            }
+        }
+
+        LoadPage();
+        SyncTranscriptState();
+        ShowInfo(failed > 0 ? InfoBarSeverity.Warning : InfoBarSeverity.Success,
+            $"已删除 {removed} 个切片" +
+            (missing > 0 ? $"（{missing} 个文件不存在，已直接清理记录）" : "") +
+            (failed > 0 ? $"；{failed} 个失败：{string.Join("；", errors)}" : ""));
     }
 
     private async void DeleteRow_Click(object sender, RoutedEventArgs e)

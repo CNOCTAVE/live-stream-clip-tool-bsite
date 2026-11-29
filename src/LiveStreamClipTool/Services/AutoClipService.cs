@@ -68,6 +68,18 @@ public sealed class AutoClipService
         Wake();
     }
 
+    /// <summary>合并切片任务插到队列首位，与切片/识别任务串行执行。</summary>
+    public bool QueueMerge(MergePayload payload)
+    {
+        if (payload.ClipIds.Count < 2 || payload.OutputPath.Length == 0)
+        {
+            return false;
+        }
+        _queue.EnqueueMerge(payload);
+        Wake();
+        return true;
+    }
+
     public (string Status, string LastError)? GetTranscribeTask(long clipId)
     {
         var task = _queue.FindByClip(clipId);
@@ -150,6 +162,10 @@ public sealed class AutoClipService
                     else if (task.TaskType == "slice" && task.RecordingId is long recordingId)
                     {
                         await ProcessOneAsync(recordingId);
+                    }
+                    else if (task.TaskType == "merge")
+                    {
+                        await ProcessMergeAsync(task.Payload);
                     }
                     else
                     {
@@ -378,6 +394,177 @@ public sealed class AutoClipService
 
         ProgressChanged?.Invoke(100, $"完成，共 {made} 段");
         Log?.Invoke($"[{nickname}] 自动切片完成，共生成 {made} 段");
+        Changed?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>按切片时间顺序合并选中的切片，保留原切片，结果作为新切片写入数据库。</summary>
+    private async Task ProcessMergeAsync(string payloadJson)
+    {
+        var payload = MergePayload.Deserialize(payloadJson)
+            ?? throw new InvalidOperationException("合并任务参数无效");
+        if (payload.ClipIds.Count < 2)
+        {
+            throw new InvalidOperationException("合并任务缺少切片");
+        }
+
+        var clips = payload.ClipIds
+            .Select(id => _clips.GetById(id))
+            .Where(clip => clip is not null)
+            .Select(clip => clip!)
+            .OrderBy(clip => clip.ClipTime)
+            .ThenBy(clip => clip.Id)
+            .ToList();
+        if (clips.Count != payload.ClipIds.Count)
+        {
+            throw new InvalidOperationException("部分待合并切片记录已被删除");
+        }
+        foreach (var clip in clips)
+        {
+            if (!File.Exists(clip.FilePath))
+            {
+                throw new InvalidOperationException(
+                    $"切片文件不存在（{Path.GetFileName(clip.FilePath)}）");
+            }
+        }
+
+        var ffmpeg = _deps.FindFfmpegPath();
+        if (ffmpeg.Length == 0)
+        {
+            throw new InvalidOperationException("缺少 ffmpeg，请先到「依赖管理」安装");
+        }
+
+        var outputPath = payload.OutputPath;
+        var outDir = Path.GetDirectoryName(outputPath) ?? "";
+        if (outDir.Length > 0)
+        {
+            Directory.CreateDirectory(outDir);
+        }
+
+        var nickname = string.IsNullOrWhiteSpace(payload.StreamerNickname)
+            ? "未命名"
+            : payload.StreamerNickname;
+        Log?.Invoke($"[{nickname}] 开始合并 {clips.Count} 个切片，新序号 第{payload.Sequence}段");
+        ProgressChanged?.Invoke(0, "正在合并切片");
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = ffmpeg,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        psi.ArgumentList.Add("-hide_banner");
+        psi.ArgumentList.Add("-loglevel");
+        psi.ArgumentList.Add("error");
+
+        // 用 concat 列表文件 + -c copy 直接拼接，避免重新编码。
+        var listPath = Path.Combine(_paths.TempDir, $"merge_{Guid.NewGuid():N}.txt");
+        Directory.CreateDirectory(Path.GetDirectoryName(listPath)!);
+        var lines = clips.Select(clip =>
+        {
+            var path = Path.GetFullPath(clip.FilePath)
+                .Replace('\\', '/').Replace("'", @"'\''");
+            return $"file '{path}'";
+        });
+        await File.WriteAllLinesAsync(listPath, lines);
+
+        psi.ArgumentList.Add("-f");
+        psi.ArgumentList.Add("concat");
+        psi.ArgumentList.Add("-safe");
+        psi.ArgumentList.Add("0");
+        psi.ArgumentList.Add("-i");
+        psi.ArgumentList.Add(listPath);
+        psi.ArgumentList.Add("-map");
+        psi.ArgumentList.Add("0:v:0");
+        psi.ArgumentList.Add("-map");
+        psi.ArgumentList.Add("0:a:0?");
+        psi.ArgumentList.Add("-c");
+        psi.ArgumentList.Add("copy");
+        psi.ArgumentList.Add("-movflags");
+        psi.ArgumentList.Add("+faststart");
+        psi.ArgumentList.Add("-y");
+        psi.ArgumentList.Add(outputPath);
+
+        try
+        {
+            using var proc = new Process { StartInfo = psi };
+            proc.Start();
+            var errTask = proc.StandardError.ReadToEndAsync();
+            _ = proc.StandardOutput.ReadToEndAsync();
+            await proc.WaitForExitAsync();
+            var err = await errTask;
+            if (proc.ExitCode != 0)
+            {
+                var detail = string.IsNullOrWhiteSpace(err)
+                    ? ""
+                    : err.Trim().Split('\n')[^1].Trim();
+                throw new InvalidOperationException(
+                    $"合并失败（退出码 {proc.ExitCode}）：{detail}");
+            }
+        }
+        finally
+        {
+            try
+            {
+                File.Delete(listPath);
+            }
+            catch
+            {
+                // 临时列表删除失败不影响合并结果
+            }
+        }
+
+        if (!File.Exists(outputPath) || new FileInfo(outputPath).Length <= 1024)
+        {
+            throw new InvalidOperationException("合并结果文件不存在或为空");
+        }
+
+        // 按同样的切片时间顺序合并对应的语音转文字 txt，文件名与合并视频相同（仅扩展名为 .txt）。
+        try
+        {
+            var parts = new List<string>();
+            foreach (var clip in clips)
+            {
+                var txtPath = WhisperService.TranscriptPathFor(clip.FilePath);
+                if (!File.Exists(txtPath))
+                {
+                    continue;
+                }
+                parts.Add((await File.ReadAllTextAsync(txtPath)).TrimEnd('\r', '\n'));
+            }
+            if (parts.Count > 0)
+            {
+                var mergedTxtPath = WhisperService.TranscriptPathFor(outputPath);
+                await File.WriteAllTextAsync(mergedTxtPath, string.Join(Environment.NewLine, parts));
+                Log?.Invoke($"[{nickname}] 已合并 {parts.Count} 个文字文件：{Path.GetFileName(mergedTxtPath)}");
+            }
+        }
+        catch (Exception ex)
+        {
+            // 文字文件合并不影响视频合并结果，仅记录日志。
+            Log?.Invoke($"[{nickname}] 文字文件合并失败：{ex.Message}");
+        }
+
+        var merged = new Clip
+        {
+            StreamerId = payload.StreamerId,
+            RecordingId = null,
+            Title = $"{nickname} 第{payload.Sequence}段（合并）",
+            FilePath = outputPath,
+            // 列表按切片时间倒序；锚点是该主播时间最大的切片，往后加一秒，
+            // 使合并结果排在它之后一位（即列表最顶部）。旧任务无锚点时退化处理。
+            ClipTime = (payload.AnchorClipTime == default
+                    ? clips[0].ClipTime
+                    : payload.AnchorClipTime).AddSeconds(1),
+            DurationSeconds = clips.Sum(clip => clip.DurationSeconds)
+        };
+        merged.Id = _clips.Insert(merged);
+
+        ProgressChanged?.Invoke(100, $"合并完成，共 {clips.Count} 段");
+        Log?.Invoke($"[{nickname}] 已合并 {clips.Count} 个切片：{Path.GetFileName(outputPath)}，新序号 第{payload.Sequence}段");
         Changed?.Invoke(this, EventArgs.Empty);
     }
 

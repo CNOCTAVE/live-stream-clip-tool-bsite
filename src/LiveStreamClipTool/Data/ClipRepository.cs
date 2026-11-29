@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of LiveStreamClipTool; see LICENSE for the full license text.
 
+using System.Text.RegularExpressions;
 using LiveStreamClipTool.Models;
 using Microsoft.Data.Sqlite;
 
@@ -9,6 +10,8 @@ namespace LiveStreamClipTool.Data;
 
 public sealed class ClipRepository
 {
+    private static readonly Regex SequencePattern = new(@"第\s*(\d+)\s*段", RegexOptions.Compiled);
+
     private readonly Database _db;
 
     public ClipRepository(Database db) => _db = db;
@@ -127,6 +130,53 @@ public sealed class ClipRepository
             list.Add(Map(reader));
         }
         return list;
+    }
+
+    /// <summary>
+    /// 该主播所有切片中的最大「第N段」序号；标题或文件名中找不到时返回 0。
+    /// 新切片的序号取该值 +1。
+    /// </summary>
+    public int GetMaxSequence(long streamerId)
+    {
+        using var conn = _db.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT title, file_path FROM clips WHERE streamer_id = @sid;
+            """;
+        cmd.Parameters.AddWithValue("@sid", streamerId);
+        using var reader = cmd.ExecuteReader();
+        var max = 0;
+        while (reader.Read())
+        {
+            max = Math.Max(max, ParseSequence(reader.GetString(0)));
+            max = Math.Max(max, ParseSequence(reader.GetString(1)));
+        }
+        return max;
+    }
+
+    /// <summary>该主播所有切片里时间最晚的切片时间；没有切片时返回 DateTime.MinValue。</summary>
+    public DateTime GetMaxClipTime(long streamerId)
+    {
+        using var conn = _db.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT clip_time FROM clips WHERE streamer_id = @sid
+            ORDER BY clip_time DESC, id DESC LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("@sid", streamerId);
+        return cmd.ExecuteScalar() is string value ? RepoUtil.Parse(value) : DateTime.MinValue;
+    }
+
+    private static int ParseSequence(string text)
+    {
+        foreach (Match match in SequencePattern.Matches(text))
+        {
+            if (int.TryParse(match.Groups[1].Value, out var value))
+            {
+                return value;
+            }
+        }
+        return 0;
     }
 
     public Clip? GetById(long id)
