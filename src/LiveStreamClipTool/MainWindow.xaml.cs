@@ -73,6 +73,7 @@ public sealed partial class MainWindow : Window
         Type pageType = tag switch
         {
             "streamers" => typeof(StreamerPage),
+            "blacklist" => typeof(BlacklistPage),
             "recording" => typeof(RecordingPage),
             "clips" => typeof(ClipPage),
             "clip-export" => typeof(ClipExportPage),

@@ -53,6 +53,7 @@ public sealed class RecordingService
     private readonly SettingsStore _settings;
     private readonly PathService _paths;
     private readonly StreamerRepository _streamers;
+    private readonly BlacklistRepository _blacklist;
     private readonly RecordingRepository _recordings;
     private readonly DependencyService _deps;
     private readonly SemaphoreSlim _startGate = new(1, 1);
@@ -66,6 +67,7 @@ public sealed class RecordingService
         SettingsStore settings,
         PathService paths,
         StreamerRepository streamers,
+        BlacklistRepository blacklist,
         RecordingRepository recordings,
         DependencyService deps)
     {
@@ -73,6 +75,7 @@ public sealed class RecordingService
         _settings = settings;
         _paths = paths;
         _streamers = streamers;
+        _blacklist = blacklist;
         _recordings = recordings;
         _deps = deps;
     }
@@ -111,6 +114,11 @@ public sealed class RecordingService
         await _startGate.WaitAsync(ct);
         try
         {
+            if (_blacklist.FindByUid(streamer.Uid) is not null)
+            {
+                return new StartRecordResult { Ok = false, Message = "该主播在黑名单中，已跳过录制" };
+            }
+
             lock (_gate)
             {
                 if (streamer.RoomId.Length > 0 && _activeByRoom.ContainsKey(streamer.RoomId))

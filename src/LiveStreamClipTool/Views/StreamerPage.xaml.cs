@@ -282,6 +282,11 @@ public sealed partial class StreamerPage : Page
         }
 
         var probe = dialog.Probe;
+        if (AppServices.Blacklist.FindByUid(probe.Uid) is not null)
+        {
+            ShowInfo($"主播「{probe.Nickname}」在黑名单中，已跳过添加", InfoBarSeverity.Warning);
+            return;
+        }
         var existing = AppServices.Streamers.FindByUid(probe.Uid);
         if (existing is not null)
         {
@@ -329,8 +334,11 @@ public sealed partial class StreamerPage : Page
 
             var existing = AppServices.Streamers.GetAll()
                 .ToDictionary(s => s.Uid, s => s.Id, StringComparer.Ordinal);
+            var blacklisted = AppServices.Blacklist.GetAll()
+                .Select(b => b.Uid).ToHashSet(StringComparer.Ordinal);
             var added = 0;
             var updated = 0;
+            var skipped = 0;
             for (var i = 0; i < rooms.Count; i++)
             {
                 if (i > 0 && i % 100 == 0)
@@ -338,6 +346,11 @@ public sealed partial class StreamerPage : Page
                     SortHint.Text = $"正在写入主播 {i + 1}/{rooms.Count}…";
                 }
                 var room = rooms[i];
+                if (blacklisted.Contains(room.Uid))
+                {
+                    skipped++;
+                    continue;
+                }
                 var nickname = room.Nickname.Length > 0 ? room.Nickname : room.Uid;
                 if (existing.TryGetValue(room.Uid, out var id))
                 {
@@ -354,7 +367,8 @@ public sealed partial class StreamerPage : Page
             }
             LoadData();
             ShowInfo($"已从「{areaLabel}」添加 {added} 位主播" +
-                     (updated > 0 ? $"，更新 {updated} 位已有主播" : "") + limitNote,
+                     (updated > 0 ? $"，更新 {updated} 位已有主播" : "") +
+                     (skipped > 0 ? $"，跳过黑名单主播 {skipped} 位" : "") + limitNote,
                 InfoBarSeverity.Success);
         }
         catch (Exception ex)

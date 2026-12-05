@@ -5,6 +5,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using LiveStreamClipTool.Data;
 using LiveStreamClipTool.Models;
 
@@ -16,6 +17,17 @@ namespace LiveStreamClipTool.Services;
 /// 再用 ffmpeg 逐段切出 mp4，写入 clips 表。
 /// 开始前会检查 CPU 总占用与最高单核占用，过高时等待，避免和录制/观看抢占资源。
 /// </summary>
+/// <summary>
+/// 任务自身的输入不可处理（如 ffmpeg 报错）时抛出：
+/// 该任务将从队列中直接清除，而不是标记 error 留在库里。
+/// </summary>
+public sealed class QueueTaskClearedException : Exception
+{
+    public QueueTaskClearedException(string message) : base(message)
+    {
+    }
+}
+
 public sealed class AutoClipService
 {
     private readonly SettingsStore _settings;
@@ -142,12 +154,23 @@ public sealed class AutoClipService
             {
                 // 先等资源再取任务：等待 CPU 期间用户可能清空队列，
                 // 这样不会出现「已清空却仍执行一条」的情况。
-                if (!_queue.HasPending())
+                QueueTask? task;
+                try
                 {
-                    break;
+                    if (!_queue.HasPending())
+                    {
+                        break;
+                    }
+                    await WaitForCpuAsync();
+                    task = _queue.GetNextPending();
                 }
-                await WaitForCpuAsync();
-                var task = _queue.GetNextPending();
+                catch (Exception ex)
+                {
+                    // 取任务阶段被打断不能让 worker 静默死亡，否则队列会无提示挂死
+                    Log?.Invoke($"队列任务获取失败：{ex.Message}，8 秒后重试");
+                    await Task.Delay(TimeSpan.FromSeconds(8));
+                    continue;
+                }
                 if (task is null)
                 {
                     break;
@@ -175,16 +198,32 @@ public sealed class AutoClipService
                 }
                 catch (Exception ex)
                 {
-                    _queue.MarkError(task.Id, ex.Message);
                     Log?.Invoke($"自动任务失败：{ex.Message}");
+                    try
+                    {
+                        if (ex is QueueTaskClearedException)
+                        {
+                            // 输入不可处理：直接从队列清除该任务
+                            _queue.DeleteById(task.Id);
+                            Log?.Invoke($"任务 {task.Id} 已从队列清除");
+                        }
+                        else
+                        {
+                            _queue.MarkError(task.Id, ex.Message);
+                        }
+                    }
+                    catch (Exception markEx)
+                    {
+                        Log?.Invoke($"任务 {task.Id} 状态标记失败：{markEx.Message}");
+                    }
                 }
-                Changed?.Invoke(this, EventArgs.Empty);
+                NotifyChanged();
             }
         }
         finally
         {
             Interlocked.Exchange(ref _running, 0);
-            Changed?.Invoke(this, EventArgs.Empty);
+            NotifyChanged();
             // 收尾瞬间可能又有新任务入队（Queue 看到 running=1 不会启动新 worker）
             if (_queue.HasPending())
             {
@@ -193,9 +232,23 @@ public sealed class AutoClipService
         }
     }
 
+    /// <summary>通知界面刷新；订阅者（页面）抛异常不能拖垮队列 worker。</summary>
+    private void NotifyChanged()
+    {
+        try
+        {
+            Changed?.Invoke(this, EventArgs.Empty);
+        }
+        catch (Exception ex)
+        {
+            Log?.Invoke($"队列状态刷新失败：{ex.Message}");
+        }
+    }
+
     private async Task WaitForCpuAsync()
     {
         var announced = false;
+        var waitCycles = 0;
         while (true)
         {
             var s = _settings.Current;
@@ -222,6 +275,12 @@ public sealed class AutoClipService
                 Log?.Invoke(
                     $"CPU 占用较高（总 {usage.TotalPercent:0}% / 最高单核 {usage.MaxCorePercent:0}%），暂停切片等待资源空闲");
                 ProgressChanged?.Invoke(0, "等待 CPU 空闲");
+            }
+            else if (++waitCycles % 15 == 0)
+            {
+                // 长时间等待时周期性提醒，避免被误认为队列挂死
+                Log?.Invoke(
+                    $"仍在等待 CPU 空闲（总 {usage.TotalPercent:0}% / 最高单核 {usage.MaxCorePercent:0}%，阈值 总 {s.CpuTotalThreshold}% / 单核 {s.CpuCoreThreshold}%）");
             }
             await Task.Delay(TimeSpan.FromSeconds(8));
         }
@@ -317,7 +376,16 @@ public sealed class AutoClipService
                     Log?.Invoke(line[5..]);
                 }
             }
-            await proc.WaitForExitAsync();
+            try
+            {
+                // 检测脚本同样可能对损坏输入空转，看门狗兜底
+                await WaitForExitAsync(proc, TimeSpan.FromMinutes(30));
+            }
+            catch (TimeoutException)
+            {
+                TryKillTree(proc);
+                throw new InvalidOperationException("自动切片分析超时（>30 分钟），已终止");
+            }
             detectOk = proc.ExitCode == 0 && File.Exists(jsonPath);
             if (!detectOk)
             {
@@ -433,17 +501,34 @@ public sealed class AutoClipService
             throw new InvalidOperationException("缺少 ffmpeg，请先到「依赖管理」安装");
         }
 
-        var outputPath = payload.OutputPath;
-        var outDir = Path.GetDirectoryName(outputPath) ?? "";
-        if (outDir.Length > 0)
-        {
-            Directory.CreateDirectory(outDir);
-        }
-
         var nickname = string.IsNullOrWhiteSpace(payload.StreamerNickname)
             ? "未命名"
             : payload.StreamerNickname;
-        Log?.Invoke($"[{nickname}] 开始合并 {clips.Count} 个切片，新序号 第{payload.Sequence}段");
+
+        // 序号不能沿用入队时的值：连续多次合并的任务在排队期间，
+        // 前一次合并尚未入库，入队时算出的最大序号+1会重复。执行时按当前库里的最大序号重算。
+        var dir = Path.GetDirectoryName(payload.OutputPath) ?? "";
+        if (dir.Length > 0)
+        {
+            Directory.CreateDirectory(dir);
+        }
+        var ext = Path.GetExtension(payload.OutputPath);
+        var oldBase = Path.GetFileNameWithoutExtension(payload.OutputPath);
+        var part = Regex.Replace(oldBase, @"_第\d+段_合并(_\d+)?$", "");
+        if (part.Length == 0 || part == oldBase)
+        {
+            part = PathService.SanitizePart(nickname);
+        }
+        var sequence = _clips.GetMaxSequence(payload.StreamerId) + 1;
+        var fileName = $"{part}_第{sequence:00}段_合并{ext}";
+        var outputPath = Path.Combine(dir, fileName);
+        for (var i = 2; File.Exists(outputPath); i++)
+        {
+            fileName = $"{part}_第{sequence:00}段_合并_{i}{ext}";
+            outputPath = Path.Combine(dir, fileName);
+        }
+
+        Log?.Invoke($"[{nickname}] 开始合并 {clips.Count} 个切片，新序号 第{sequence}段");
         ProgressChanged?.Invoke(0, "正在合并切片");
 
         var psi = new ProcessStartInfo
@@ -552,7 +637,7 @@ public sealed class AutoClipService
         {
             StreamerId = payload.StreamerId,
             RecordingId = null,
-            Title = $"{nickname} 第{payload.Sequence}段（合并）",
+            Title = $"{nickname} 第{sequence}段（合并）",
             FilePath = outputPath,
             // 列表按切片时间倒序；锚点是该主播时间最大的切片，往后加一秒，
             // 使合并结果排在它之后一位（即列表最顶部）。旧任务无锚点时退化处理。
@@ -564,7 +649,7 @@ public sealed class AutoClipService
         merged.Id = _clips.Insert(merged);
 
         ProgressChanged?.Invoke(100, $"合并完成，共 {clips.Count} 段");
-        Log?.Invoke($"[{nickname}] 已合并 {clips.Count} 个切片：{Path.GetFileName(outputPath)}，新序号 第{payload.Sequence}段");
+        Log?.Invoke($"[{nickname}] 已合并 {clips.Count} 个切片：{Path.GetFileName(outputPath)}，新序号 第{sequence}段");
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
@@ -631,15 +716,12 @@ public sealed class AutoClipService
         proc.Start();
         var errTask = proc.StandardError.ReadToEndAsync();
         _ = proc.StandardOutput.ReadToEndAsync();
-        await proc.WaitForExitAsync();
+        await WatchCutProcessAsync(proc, output, duration, errTask);
         var err = await errTask;
         if (proc.ExitCode != 0)
         {
-            if (!string.IsNullOrWhiteSpace(err))
-            {
-                Log?.Invoke("ffmpeg：" + err.Trim().Split('\n')[^1].Trim());
-            }
-            return false;
+            // ffmpeg 报错说明该输入无法处理，直接清除队列任务，避免空转或无限重试
+            throw new QueueTaskClearedException(TrimFfmpegError(err));
         }
         return File.Exists(output) && new FileInfo(output).Length > 1024;
     }
@@ -702,6 +784,100 @@ public sealed class AutoClipService
         finally
         {
             Interlocked.Exchange(ref _runningClipId, -1);
+        }
+    }
+
+    /// <summary>
+    /// 等待子进程退出，超时抛 TimeoutException。
+    /// ffmpeg/python 子进程对损坏的输入可能空转（CPU 100% 且无输出、永不退出），
+    /// 无限等待会堵死整个队列，必须设看门狗。
+    /// </summary>
+    private static async Task WaitForExitAsync(Process proc, TimeSpan timeout)
+    {
+        using var cts = new CancellationTokenSource(timeout);
+        try
+        {
+            await proc.WaitForExitAsync(cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            throw new TimeoutException();
+        }
+    }
+
+    /// <summary>
+    /// ffmpeg 切片看门狗：
+    /// 启动 10 秒起每 10 秒用纯文本方式检查输出文件——若大小始终不足 1KB 且不再增长，
+    /// 判定 ffmpeg 内部报错空转，立即整树终止并从队列清除该任务；
+    /// 否则最多等满 30 分钟硬上限。
+    /// </summary>
+    private async Task WatchCutProcessAsync(
+        Process proc, string output, double duration, Task<string> errTask)
+    {
+        var deadline = DateTime.UtcNow + TimeoutForCut(duration);
+        long lastSize = -1;
+        while (true)
+        {
+            if (proc.WaitForExit(0))
+            {
+                return;
+            }
+            if (DateTime.UtcNow >= deadline)
+            {
+                TryKillTree(proc);
+                await TryReadStderr(errTask);
+                Log?.Invoke($"ffmpeg 切片超时（>{TimeoutForCut(duration).TotalMinutes:0} 分钟），已终止：" +
+                            Path.GetFileName(output));
+                return;
+            }
+            await Task.Delay(TimeSpan.FromSeconds(10));
+            var size = File.Exists(output) ? new FileInfo(output).Length : 0;
+            if (size < 1024 && size == lastSize)
+            {
+                TryKillTree(proc);
+                var stderrTail = await TryReadStderr(errTask);
+                Log?.Invoke("ffmpeg 输出无增长，疑似内部报错，已终止：" +
+                            Path.GetFileName(output));
+                throw new QueueTaskClearedException(TrimFfmpegError(stderrTail));
+            }
+            lastSize = size;
+        }
+    }
+
+    /// <summary>单段切片的看门狗上限。</summary>
+    private static TimeSpan TimeoutForCut(double durationSeconds) => TimeSpan.FromMinutes(30);
+
+    /// <summary>尽量读取已启动的 stderr 收集任务，最多等 5 秒。</summary>
+    private static async Task<string> TryReadStderr(Task<string> errTask)
+    {
+        var done = await Task.WhenAny(errTask, Task.Delay(TimeSpan.FromSeconds(5)));
+        return done == errTask ? await errTask : "";
+    }
+
+    /// <summary>取 ffmpeg stderr 的最后一行作为错误摘要。</summary>
+    private static string TrimFfmpegError(string stderr)
+    {
+        var tail = stderr.Trim();
+        if (tail.Length == 0)
+        {
+            return "ffmpeg 退出码非 0（无 stderr 输出）";
+        }
+        return "ffmpeg：" + tail.Split('\n')[^1].Trim();
+    }
+
+    /// <summary>连同子进程一起终止（chocolatey 的 ffmpeg 垫片会另起真实 ffmpeg 子进程）。</summary>
+    private static void TryKillTree(Process proc)
+    {
+        try
+        {
+            if (!proc.HasExited)
+            {
+                proc.Kill(entireProcessTree: true);
+            }
+        }
+        catch
+        {
+            // 进程可能已自行退出
         }
     }
 

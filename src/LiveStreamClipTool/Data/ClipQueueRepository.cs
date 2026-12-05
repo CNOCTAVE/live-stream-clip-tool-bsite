@@ -189,6 +189,16 @@ public sealed class ClipQueueRepository
         return cmd.ExecuteNonQuery();
     }
 
+    /// <summary>按任务 ID 直接删除（含 running 状态）；用于 ffmpeg 报错等需彻底清除的任务。</summary>
+    public void DeleteById(long id)
+    {
+        using var conn = _db.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM clip_queue WHERE id = @id;";
+        cmd.Parameters.AddWithValue("@id", id);
+        cmd.ExecuteNonQuery();
+    }
+
     private void SetStatus(long id, string status, string? error, bool bumpAttempts)
     {
         using var conn = _db.Open();

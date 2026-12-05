@@ -41,6 +41,11 @@
                         <FontIcon Glyph="&#xEDE1;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
+                <NavigationViewItem Content="主播黑名单" Tag="blacklist">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE7BA;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
                 <NavigationViewItem Content="依赖管理" Tag="dependencies">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE896;" />

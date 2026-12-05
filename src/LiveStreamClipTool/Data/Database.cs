@@ -46,6 +46,15 @@ public sealed class Database
                 updated_at  TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS streamer_blacklist (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                uid         TEXT NOT NULL UNIQUE,
+                nickname    TEXT NOT NULL DEFAULT '',
+                room_id     TEXT NOT NULL DEFAULT '',
+                reason      TEXT NOT NULL DEFAULT '',
+                created_at  TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS recordings (
                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
                 streamer_id   INTEGER NOT NULL,

@@ -13,6 +13,7 @@ public static class AppServices
     public static SettingsStore Settings { get; private set; } = null!;
     public static PathService Paths { get; private set; } = null!;
     public static StreamerRepository Streamers { get; private set; } = null!;
+    public static BlacklistRepository Blacklist { get; private set; } = null!;
     public static RecordingRepository Recordings { get; private set; } = null!;
     public static ClipRepository Clips { get; private set; } = null!;
     public static ClipQueueRepository ClipQueue { get; private set; } = null!;
@@ -32,6 +33,7 @@ public static class AppServices
         Settings = new SettingsStore(settingsRepo);
         Paths = new PathService(Settings);
         Streamers = new StreamerRepository(Db);
+        Blacklist = new BlacklistRepository(Db);
         Recordings = new RecordingRepository(Db);
         Clips = new ClipRepository(Db);
         ClipQueue = new ClipQueueRepository(Db);
@@ -40,7 +42,7 @@ public static class AppServices
         Whisper = new WhisperService(Dependencies);
         Cover = new CoverService(Dependencies, Paths);
         AutoClip = new AutoClipService(Settings, Paths, Recordings, Clips, ClipQueue, Dependencies, Whisper);
-        Recorder = new RecordingService(Bili, Settings, Paths, Streamers, Recordings, Dependencies);
+        Recorder = new RecordingService(Bili, Settings, Paths, Streamers, Blacklist, Recordings, Dependencies);
         Recorder.SetAutoClip(AutoClip);
     }
 }
