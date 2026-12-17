@@ -611,7 +611,7 @@ public sealed partial class ClipExportPage : Page
     private void FileNameBox_TextChanged(object sender, TextChangedEventArgs e) =>
         UpdatePanelState();
 
-    private async void Export_Click(object sender, RoutedEventArgs e)
+    private void Export_Click(object sender, RoutedEventArgs e)
     {
         if (_current is null || _exporting)
         {
@@ -658,29 +658,11 @@ public sealed partial class ClipExportPage : Page
         {
             try
             {
-                await Task.Run(() => File.Copy(row.FilePath, newPath, overwrite: false));
+                File.Move(row.FilePath, newPath);
             }
             catch (Exception ex)
             {
-                ShowInfo(InfoBarSeverity.Error, "复制切片失败：" + ex.Message);
-                return;
-            }
-
-            try
-            {
-                File.Delete(row.FilePath);
-            }
-            catch (Exception ex)
-            {
-                try
-                {
-                    File.Delete(newPath);
-                }
-                catch
-                {
-                    // 撤销失败时保留副本，提示用户手动处理
-                }
-                ShowInfo(InfoBarSeverity.Error, "复制成功但删除原切片失败，已撤销：" + ex.Message);
+                ShowInfo(InfoBarSeverity.Error, "重命名切片失败：" + ex.Message);
                 return;
             }
 
@@ -734,7 +716,7 @@ public sealed partial class ClipExportPage : Page
             ShowInfo(dbError.Length > 0 || txtNote.Length > 0 || coverNote.Length > 0
                     ? InfoBarSeverity.Warning
                     : InfoBarSeverity.Success,
-                $"已导出为「{name}{ext}」，原切片已删除{txtNote}{coverNote}{dbError}");
+                $"已导出为「{name}{ext}」，原文件已重命名{txtNote}{coverNote}{dbError}");
         }
         finally
         {
